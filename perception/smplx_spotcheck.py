@@ -1,30 +1,105 @@
 """
-smplx_spotcheck.py — Phase 3: Volumetric Spot-Checking via SMPL-X
+smplx_spotcheck.py — Volumetric spot-checking via the SMPL-X body model.
 
-Regresses a full 3-D body mesh from a single RGB frame using the SMPL-X
-parametric body model, then extracts deep biomechanical metrics (spinal
-alignment, shoulder symmetry) that a 2-D skeleton alone cannot capture.
+READ THIS BEFORE CITING ANY NUMBER THIS MODULE PRODUCES
+═══════════════════════════════════════════════════════
+There are three distinct operating modes, and only one of them is a real
+measurement.  Every payload carries a ``provenance`` field naming which
+one produced it, and ``spinal_alignment_score`` must never be reported
+without it.
 
-MOCK_MODE (default True)
-    Bypasses all PyTorch / SMPL-X initialisation so the module runs on any
-    hardware (MacBook Air, CI runner, etc.) without a GPU.  Returns a
-    deterministic mock payload so downstream phases (RAG pipeline, UI) can
-    be developed and tested locally.
+``MOCK``
+    Returns a hardcoded constant.  Runs anywhere, measures nothing.
+    Exists so the UI and the reasoning layer can be developed without a
+    GPU.  Any figure derived from this is fabricated.
 
-    Set MOCK_MODE=False on a machine with a CUDA GPU and the SMPL-X .pkl
-    model files downloaded into ``model_folder``.
+``KINEMATIC_HINT``  (what ``MOCK_MODE=False`` did historically)
+    Runs a genuine SMPL-X forward pass, but the pose parameters are not
+    regressed from the image.  ``betas`` and ``global_orient`` are zero,
+    and ``body_pose`` is zero except for a torso-lean angle computed
+    from MediaPipe landmarks and written into the three spine joints.
+    The spinal-alignment score then measures the spine angle of the
+    resulting mesh — i.e. it largely recovers the value that was just
+    injected.  It validates that the forward pass and metric extraction
+    work; it does NOT add information beyond what the 2-D skeleton
+    already contained.  Do not describe this as "3-D mesh recovery from
+    a single RGB frame".
+
+``REGRESSED``
+    A real image-to-SMPL-X regressor (SMPLer-X, CLIFF, PyMAF-X,
+    SMPLify-X) estimates pose and shape from pixels.  This is the only
+    mode in which the volumetric pass contributes information the
+    skeleton lacks.  Supply one via the ``regressor`` argument; see
+    :class:`PoseRegressor`.  No regressor ships with this repository —
+    the hook exists so the claim can be made honestly once one is wired
+    in, rather than being asserted on top of KINEMATIC_HINT.
+
+The ``strict`` flag makes silent degradation impossible: with
+``strict=True`` a failed initialisation raises instead of quietly
+falling back to MOCK, so an evaluation run cannot record mock constants
+believing they came from a GPU.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import numpy as np
 
+from utils.biomech import (
+    MAX_SPINAL_DEVIATION_DEG,
+    SHOULDER_SYMMETRY_ZERO_AT_M,
+    SPINE_SCORE_MILD,
+    SPINE_SCORE_SEVERE,
+)
+
 logger = logging.getLogger(__name__)
+
+
+class Provenance(str, Enum):
+    """How a payload's numbers were produced. Always present in output."""
+
+    MOCK = "mock"
+    KINEMATIC_HINT = "kinematic_hint"
+    REGRESSED = "regressed"
+
+    @property
+    def is_measurement(self) -> bool:
+        """True only for modes that measure something from the image."""
+        return self is Provenance.REGRESSED
+
+
+class PoseRegressor(Protocol):
+    """Interface for a real image-to-SMPL-X regressor.
+
+    Implement this to upgrade the pipeline from KINEMATIC_HINT to
+    REGRESSED.  Returns SMPL-X parameters estimated from the image.
+
+    Expected shapes:
+        betas         (1, 10)
+        body_pose     (1, 63)
+        global_orient (1, 3)
+    """
+
+    def __call__(
+        self, image_bgr: np.ndarray, landmarks: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        ...
+
+
+#: Payload returned whenever nothing was actually measured.
+def _mock_payload() -> Dict[str, Any]:
+    return {
+        "spinal_alignment_score": 0.85,
+        "shoulder_symmetry": 0.90,
+        "posture_warning": "None",
+        "provenance": Provenance.MOCK.value,
+        "is_measurement": False,
+    }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # SMPL-X body-joint indices (22-joint kinematic tree)
@@ -66,7 +141,9 @@ _SPINE_CHAIN: List[int] = [_PELVIS, _SPINE1, _SPINE2, _SPINE3, _NECK]
 
 # Maximum tolerable average inter-segment deviation (degrees).
 # 30° maps to a score of 0.0 (severe rounding / hyperextension).
-_MAX_DEVIATION_DEG: float = 30.0
+#: Superseded by utils.biomech.MAX_SPINAL_DEVIATION_DEG; kept as an alias
+#: so external callers that imported this name keep working.
+_MAX_DEVIATION_DEG: float = MAX_SPINAL_DEVIATION_DEG
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # body_pose ↔ joint mapping reference
@@ -89,17 +166,25 @@ _SPINE3_POSE_SLICE = slice(24, 27)
 
 
 class SMPLXSpotChecker:
-    """Regress an SMPL-X mesh from an RGB frame + MediaPipe landmarks and
-    extract volumetric posture metrics.
+    """Build an SMPL-X mesh and extract volumetric posture metrics.
+
+    Read the module docstring before interpreting any output: whether
+    this is a measurement depends entirely on ``provenance``.
 
     Parameters
     ----------
     MOCK_MODE : bool
         If *True* (default), skip all heavy imports (``torch``, ``smplx``)
-        and return a deterministic mock payload.
+        and return a constant payload. Measures nothing.
     model_folder : Path | str | None
         Directory containing SMPL-X ``.pkl`` model files (e.g.
         ``SMPLX_NEUTRAL.pkl``).  Required when ``MOCK_MODE=False``.
+    regressor : PoseRegressor | None
+        A real image-to-SMPL-X regressor. Supplying one is what upgrades
+        the output from KINEMATIC_HINT to an actual volumetric estimate.
+    strict : bool
+        Raise instead of silently degrading to MOCK on failure. Use this
+        for any run whose numbers will be reported.
     """
 
     # ------------------------------------------------------------------
@@ -110,29 +195,54 @@ class SMPLXSpotChecker:
         self,
         MOCK_MODE: bool = True,
         model_folder: Optional[Path | str] = None,
+        regressor: Optional[PoseRegressor] = None,
+        strict: bool = False,
     ) -> None:
         self.mock_mode: bool = MOCK_MODE
+        self.strict: bool = strict
+        self._regressor: Optional[PoseRegressor] = regressor
 
         # Lazy references — only populated when running the real model
         self._torch: Any = None
         self._body_model: Any = None
         self._device: Any = None
+        #: Mean spinal deviation at the model's neutral pose, measured at
+        #: load. 0.0 until a real model is initialised.
+        self._rest_deviation: float = 0.0
 
         if not self.mock_mode:
             try:
+                # NOTE: ``smplx.create`` appends the model type to this
+                # path itself, so it must point at the directory *containing*
+                # ``smplx/``, not at ``smplx/`` — i.e. ``models``, which then
+                # resolves to ``models/smplx/SMPLX_NEUTRAL.npz``.
                 self._init_model(
-                    Path(model_folder) if model_folder else Path("models/smplx")
+                    Path(model_folder) if model_folder else Path("models")
                 )
             except Exception as exc:
-                # Graceful degradation: if GPU setup fails for any reason
-                # (missing files, driver mismatch, OOM on model load, …)
-                # fall back to mock so Streamlit keeps running.
+                # Silent degradation is how mock constants end up in a
+                # results table. In strict mode, refuse.
+                if self.strict:
+                    raise RuntimeError(
+                        f"SMPL-X initialisation failed and strict=True: {exc}. "
+                        f"Refusing to fall back to MOCK_MODE, because mock "
+                        f"output is a constant and would be indistinguishable "
+                        f"from a measurement in downstream logs."
+                    ) from exc
                 logger.warning(
-                    "SMPL-X initialisation failed (%s). "
-                    "Falling back to MOCK_MODE=True.",
-                    exc,
+                    "SMPL-X initialisation failed (%s). Falling back to "
+                    "MOCK_MODE — output will be constant and is NOT a "
+                    "measurement.", exc,
                 )
                 self.mock_mode = True
+
+    @property
+    def provenance(self) -> Provenance:
+        """Which mode this instance will actually run in."""
+        if self.mock_mode:
+            return Provenance.MOCK
+        return (Provenance.REGRESSED if self._regressor is not None
+                else Provenance.KINEMATIC_HINT)
 
     def _init_model(self, model_folder: Path) -> None:
         """Import ``torch`` + ``smplx``, build the body model, move to
@@ -182,6 +292,39 @@ class SMPLXSpotChecker:
             f"{param_count:,}",
         )
 
+        self._rest_deviation = self._measure_rest_deviation()
+        logger.info(
+            "Spinal reference calibrated: mean rest deviation %.1f deg.",
+            self._rest_deviation,
+        )
+
+    def _measure_rest_deviation(self) -> float:
+        """Mean spinal deviation of this model at its zero (neutral) pose.
+
+        The human spine is not a straight rod: thoracic kyphosis and
+        lumbar lordosis mean that an anatomically neutral SMPL-X body
+        already shows ~29 deg of mean inter-segment deviation from
+        straight.  Scoring against 180 deg therefore rates a perfectly
+        neutral spine at ~0.04 and reports "Severe lumbar rounding" for
+        every real body.
+
+        Calibrating against the model's own rest pose makes the score
+        mean what its name says — deviation from *neutral posture*, not
+        from a straight line.  Computed once at load, from the same
+        model instance used for inference, so it stays correct if the
+        model or its shape parameters change.
+        """
+        torch = self._torch
+        with torch.no_grad():
+            out = self._body_model(
+                betas=torch.zeros(1, 10, dtype=torch.float32, device=self._device),
+                body_pose=torch.zeros(1, 63, dtype=torch.float32, device=self._device),
+                global_orient=torch.zeros(1, 3, dtype=torch.float32, device=self._device),
+            )
+        joints = out.joints[0].cpu().numpy()
+        devs = self._spine_deviations(joints)
+        return sum(devs) / len(devs) if devs else 0.0
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -209,9 +352,9 @@ class SMPLXSpotChecker:
             JSON-serialisable payload containing at least
             ``spinal_alignment_score`` and ``posture_warning``.
         """
-        # ── Mock path — works on any hardware ──
+        # ── Mock path — works on any hardware, measures nothing ──
         if self.mock_mode:
-            return {"spinal_alignment_score": 0.85, "posture_warning": "None"}
+            return _mock_payload()
 
         # ── Real path — requires PyTorch + SMPL-X ──
         try:
@@ -226,23 +369,25 @@ class SMPLXSpotChecker:
             if not oom and isinstance(exc, RuntimeError):
                 oom = "out of memory" in str(exc).lower()
 
+            if self.strict:
+                raise
+
             if oom:
                 logger.error(
-                    "CUDA out-of-memory during SMPL-X forward pass.  "
-                    "Clearing cache and falling back to MOCK_MODE."
+                    "CUDA out-of-memory during SMPL-X forward pass. Clearing "
+                    "cache and degrading to MOCK — subsequent payloads are "
+                    "constants, not measurements."
                 )
                 if self._torch.cuda.is_available():
                     self._torch.cuda.empty_cache()
                 self.mock_mode = True
-                return {
-                    "spinal_alignment_score": 0.85,
-                    "posture_warning": "None",
-                }
+                return _mock_payload()
 
-            # Non-OOM errors: log and degrade gracefully.
-            logger.exception("Unexpected error in SMPL-X inference.")
+            logger.exception(
+                "Unexpected error in SMPL-X inference; degrading to MOCK."
+            )
             self.mock_mode = True
-            return {"spinal_alignment_score": 0.85, "posture_warning": "None"}
+            return _mock_payload()
 
     # ------------------------------------------------------------------
     # Real inference path
@@ -255,37 +400,40 @@ class SMPLXSpotChecker:
     ) -> Dict[str, Any]:
         """Forward-pass through SMPL-X and extract biomechanical metrics.
 
-        In a full production pipeline a learned regressor (PyMAF-X,
-        ExPose, or SMPLify-X optimisation loop) would lift the 2-D image
-        to pose (θ) and shape (β) parameters.  Here we construct
-        *approximate* pose parameters from MediaPipe landmarks when they
-        are available, otherwise we use the neutral zero-pose, to
-        validate the complete forward-pass → metric-extraction pipeline.
+        Two paths, distinguished in the returned ``provenance``:
+
+        REGRESSED
+            A ``PoseRegressor`` was supplied, so pose and shape come from
+            the image. This is a real volumetric measurement.
+
+        KINEMATIC_HINT
+            No regressor. ``betas`` and ``global_orient`` stay at zero and
+            ``body_pose`` carries only a torso-lean angle derived from the
+            MediaPipe landmarks. Note carefully what this means: the
+            spinal-alignment score computed downstream largely recovers
+            the lean that was just written in, so it adds little beyond
+            the 2-D skeleton. It is retained because it exercises the
+            full forward-pass and metric-extraction path, which is what
+            a regressor will plug into.
         """
         torch = self._torch
+        provenance = self.provenance
 
-        # ── Shape parameters β : (1, 10) ──
-        # All zeros = average body proportions.
-        betas = torch.zeros(
-            1, 10, dtype=torch.float32, device=self._device
-        )
+        if self._regressor is not None:
+            params = self._regressor(image_array, mediapipe_landmarks)
+            betas = self._as_tensor(params.get("betas"), (1, 10))
+            body_pose = self._as_tensor(params.get("body_pose"), (1, 63))
+            global_orient = self._as_tensor(params.get("global_orient"), (1, 3))
+        else:
+            # β = 0 → average body proportions (nothing estimated).
+            betas = torch.zeros(1, 10, dtype=torch.float32, device=self._device)
+            body_pose = torch.zeros(1, 63, dtype=torch.float32, device=self._device)
+            global_orient = torch.zeros(1, 3, dtype=torch.float32, device=self._device)
 
-        # ── Body pose θ : (1, 63) — 21 joints × 3 axis-angle ──
-        body_pose = torch.zeros(
-            1, 63, dtype=torch.float32, device=self._device
-        )
-
-        # ── Global orientation : (1, 3) — root rotation ──
-        global_orient = torch.zeros(
-            1, 3, dtype=torch.float32, device=self._device
-        )
-
-        # If MediaPipe landmarks are available, inject a coarse torso-
-        # lean hint into the three spine joints.
-        if mediapipe_landmarks is not None:
-            body_pose = self._mediapipe_to_pose_hint(
-                mediapipe_landmarks, body_pose
-            )
+            if mediapipe_landmarks is not None:
+                body_pose = self._mediapipe_to_pose_hint(
+                    mediapipe_landmarks, body_pose
+                )
 
         # ── Forward pass (inference only — no gradient tape) ──
         with torch.no_grad():
@@ -314,7 +462,20 @@ class SMPLXSpotChecker:
             "shoulder_symmetry": shoulder_sym,
             "device": str(self._device),
             "mock": False,
+            "provenance": provenance.value,
+            "is_measurement": provenance.is_measurement,
         }
+
+    def _as_tensor(self, value: Any, shape: Tuple[int, ...]) -> Any:
+        """Coerce a regressor output into a device tensor of *shape*."""
+        torch = self._torch
+        if value is None:
+            return torch.zeros(*shape, dtype=torch.float32, device=self._device)
+        if isinstance(value, np.ndarray):
+            value = torch.from_numpy(value)
+        return value.reshape(*shape).to(
+            dtype=torch.float32, device=self._device,
+        )
 
     def get_mesh_data(
         self,
@@ -397,6 +558,29 @@ class SMPLXSpotChecker:
     # Biomechanical extraction helpers
     # ------------------------------------------------------------------
 
+    def _spine_deviations(self, joints_3d: np.ndarray) -> List[float]:
+        """Per-triplet deviation from straight along the axial spine chain.
+
+        Triplets: (Pelvis,Spine1,Spine2), (Spine1,Spine2,Spine3),
+        (Spine2,Spine3,Neck). Returns degrees, one per triplet, skipping
+        degenerate segments where two joints coincide.
+
+        Shared by rest-pose calibration and live scoring so the two can
+        never diverge — if they did, the reference would be measured
+        with different geometry than the value it is subtracted from.
+        """
+        spine = joints_3d[_SPINE_CHAIN]
+        out: List[float] = []
+        for i in range(len(spine) - 2):
+            A, B, C = spine[i], spine[i + 1], spine[i + 2]
+            BA, BC = A - B, C - B
+            n1, n2 = float(np.linalg.norm(BA)), float(np.linalg.norm(BC))
+            if n1 < 1e-8 or n2 < 1e-8:
+                continue
+            cos_theta = float(np.clip(np.dot(BA, BC) / (n1 * n2), -1.0, 1.0))
+            out.append(abs(180.0 - math.degrees(math.acos(cos_theta))))
+        return out
+
     def _calculate_spinal_alignment(
         self, joints_3d: np.ndarray
     ) -> Tuple[float, str]:
@@ -441,39 +625,7 @@ class SMPLXSpotChecker:
         -------
         (score, warning) : tuple[float, str]
         """
-        # Spine chain coords: shape (5, 3)
-        spine = joints_3d[_SPINE_CHAIN]
-
-        deviations_deg: List[float] = []
-
-        # Three triplets: (Pelvis,Spine1,Spine2), (Spine1,Spine2,Spine3),
-        #                  (Spine2,Spine3,Neck)
-        for i in range(len(spine) - 2):
-            A = spine[i]      # shape (3,) — e.g. Pelvis
-            B = spine[i + 1]  # shape (3,) — e.g. Spine1 (vertex)
-            C = spine[i + 2]  # shape (3,) — e.g. Spine2
-
-            # Vectors radiating from the middle joint
-            BA = A - B  # (3,)  — points toward the joint *below*
-            BC = C - B  # (3,)  — points toward the joint *above*
-
-            norm_BA = float(np.linalg.norm(BA))
-            norm_BC = float(np.linalg.norm(BC))
-
-            # Degenerate segment (two joints coincide) — skip.
-            if norm_BA < 1e-8 or norm_BC < 1e-8:
-                continue
-
-            # Dot-product → cosine of the included angle
-            cos_theta = np.dot(BA, BC) / (norm_BA * norm_BC)
-            cos_theta = float(np.clip(cos_theta, -1.0, 1.0))
-
-            theta_rad = math.acos(cos_theta)
-            theta_deg = math.degrees(theta_rad)
-
-            # Deviation from the perfectly-straight 180° baseline
-            deviation = abs(180.0 - theta_deg)
-            deviations_deg.append(deviation)
+        deviations_deg = self._spine_deviations(joints_3d)
 
         # If all segments were degenerate, assume neutral posture.
         if not deviations_deg:
@@ -481,14 +633,17 @@ class SMPLXSpotChecker:
 
         mean_deviation = sum(deviations_deg) / len(deviations_deg)
 
-        # Linear map: 0° dev → 1.0,  _MAX_DEVIATION_DEG → 0.0
-        score = max(0.0, min(1.0, 1.0 - mean_deviation / _MAX_DEVIATION_DEG))
+        # Score deviation from this model's NEUTRAL spine, not from a
+        # straight rod. See _measure_rest_deviation for why. Absolute
+        # value so hyperextension is penalised as well as flexion.
+        excess = abs(mean_deviation - self._rest_deviation)
+        score = max(0.0, min(1.0, 1.0 - excess / MAX_SPINAL_DEVIATION_DEG))
         score = round(score, 2)
 
         # Warning tiers
-        if score < 0.70:
+        if score < SPINE_SCORE_SEVERE:
             warning = "Severe lumbar rounding detected"
-        elif score < 0.85:
+        elif score < SPINE_SCORE_MILD:
             warning = "Mild spinal flexion — brace your core"
         else:
             warning = "None"
@@ -504,7 +659,7 @@ class SMPLXSpotChecker:
         left_y = float(joints_3d[_LEFT_SHOULDER, 1])
         right_y = float(joints_3d[_RIGHT_SHOULDER, 1])
         diff = abs(left_y - right_y)
-        return round(max(0.0, 1.0 - diff * 10.0), 2)
+        return round(max(0.0, 1.0 - diff / SHOULDER_SYMMETRY_ZERO_AT_M), 2)
 
     # ------------------------------------------------------------------
     # MediaPipe → SMPL-X pose hint

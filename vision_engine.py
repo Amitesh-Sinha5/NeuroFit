@@ -10,7 +10,10 @@ Pipeline:
   • **Generic rep counter** — per-exercise angle-threshold config selects
     which joint to track; a two-phase state machine (EXTENDED ↔ CONTRACTED)
     counts reps for any exercise without hardcoded curl logic.
-  • VBT fatigue flag: current rep > 1.3 × rolling mean duration
+  • Fatigue flag: current rep > FATIGUE_DURATION_RATIO × the baseline
+    locked over the warmup reps (NOT a rolling mean — a rolling baseline
+    drifts upward as the lifter slows, so fatigue would mask itself).
+    All thresholds live in ``utils.biomech``.
   • JSON-serializable telemetry dict
 """
 
@@ -25,8 +28,7 @@ import time
 import urllib.request
 import warnings
 from collections import deque
-from dataclasses import dataclass, field
-from enum import Enum, IntEnum, auto
+from enum import IntEnum
 from pathlib import Path
 from typing import Optional
 
@@ -91,120 +93,32 @@ JOINT_TRIPLETS: dict[str, tuple[int, int, int]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Exercise-specific rep counting configs
+# Rep counting / fatigue — re-exported from perception.rep_counter
 # ---------------------------------------------------------------------------
-# ``primary_angles``: which JOINT_TRIPLETS angles to average for the phase
-# detector.  ``contracted``: angle ≤ this → joint is contracted (peak effort
-# for curls, bottom of squat, etc.).  ``extended``: angle ≥ this → joint is
-# fully extended.  A full rep is EXTENDED → CONTRACTED → EXTENDED.
+# The state machine, per-exercise angle thresholds and fatigue estimator all
+# live in ``perception.rep_counter`` so they can be unit-tested without
+# importing MediaPipe/OpenCV/PyTorch.  They are re-exported here to preserve
+# this module's public API (``app.py`` imports CLASSIFIER_LABEL_TO_REP_KEY
+# from ``vision_engine``).
 
-EXERCISE_REP_CONFIG: dict[str, dict] = {
-    "bicep_curl": {
-        "primary_angles": ["left_elbow", "right_elbow"],
-        "contracted": 85.0,
-        "extended": 110.0,
-    },
-    "squat": {
-        "primary_angles": ["left_knee", "right_knee"],
-        "contracted": 120.0,
-        "extended": 145.0,
-    },
-    "pushup": {
-        "primary_angles": ["left_elbow", "right_elbow"],
-        "contracted": 110.0,
-        "extended": 145.0,
-    },
-    "deadlift": {
-        "primary_angles": ["left_hip", "right_hip"],
-        "contracted": 125.0,
-        "extended": 150.0,
-    },
-    "shoulder_press": {
-        "primary_angles": ["left_elbow", "right_elbow"],
-        "contracted": 110.0,
-        "extended": 145.0,
-    },
-    "lunge": {
-        "primary_angles": ["left_knee", "right_knee"],
-        "contracted": 120.0,
-        "extended": 148.0,
-    },
-    "lateral_raise": {
-        "primary_angles": ["left_shoulder", "right_shoulder"],
-        "contracted": 50.0,
-        "extended": 38.0,
-        "inverted": True,
-    },
-    "front_raise": {
-        "primary_angles": ["left_shoulder", "right_shoulder"],
-        "contracted": 50.0,
-        "extended": 38.0,
-        "inverted": True,
-    },
-    "tricep_dip": {
-        "primary_angles": ["left_elbow", "right_elbow"],
-        "contracted": 105.0,
-        "extended": 140.0,
-    },
-    "bent_over_row": {
-        "primary_angles": ["left_elbow", "right_elbow"],
-        "contracted": 95.0,
-        "extended": 130.0,
-    },
-    "leg_press": {
-        "primary_angles": ["left_knee", "right_knee"],
-        "contracted": 115.0,
-        "extended": 148.0,
-    },
-    "russian_twist": {
-        "primary_angles": ["left_hip", "right_hip"],
-        "contracted": 75.0,
-        "extended": 88.0,
-    },
-}
+from perception.rep_counter import (  # noqa: E402
+    CLASSIFIER_LABEL_TO_REP_KEY,
+    DEFAULT_REP_CONFIG,
+    EXERCISE_REP_CONFIG,
+    Phase,
+    RepCounter,
+    RepEvent,
+    RepState,
+    resolve_rep_config,
+)
+from utils.biomech import (  # noqa: E402
+    FATIGUE_DURATION_RATIO,
+    FATIGUE_WARMUP_REPS,
+    REP_HISTORY_SIZE,
+)
 
-DEFAULT_REP_CONFIG: dict = {
-    "primary_angles": ["left_elbow", "right_elbow"],
-    "contracted": 90.0,
-    "extended": 125.0,
-}
-
-# ---------------------------------------------------------------------------
-# Classifier label → rep config key translation
-# ---------------------------------------------------------------------------
-# The PyTorch classifier outputs labels derived from the dataset folder names
-# (e.g. "push-up", "barbell biceps curl").  EXERCISE_REP_CONFIG uses short
-# keys (e.g. "pushup", "bicep_curl").  This dict bridges the gap so the rep
-# state machine always finds the right angle thresholds.
-
-CLASSIFIER_LABEL_TO_REP_KEY: dict[str, str] = {
-    "barbell biceps curl": "bicep_curl",
-    "hammer curl": "bicep_curl",
-    "bench press": "pushup",
-    "decline bench press": "pushup",
-    "incline bench press": "pushup",
-    "chest fly machine": "pushup",
-    "push-up": "pushup",
-    "deadlift": "deadlift",
-    "romanian deadlift": "deadlift",
-    "squat": "squat",
-    "hip thrust": "deadlift",
-    "lateral raise": "lateral_raise",
-    "shoulder press": "shoulder_press",
-    "lat pulldown": "bent_over_row",
-    "t bar row": "bent_over_row",
-    "pull Up": "bent_over_row",
-    "tricep dips": "tricep_dip",
-    "tricep Pushdown": "tricep_dip",
-    "leg extension": "leg_press",
-    "leg raises": "russian_twist",
-    "russian twist": "russian_twist",
-    "plank": "pushup",
-}
-
-FATIGUE_MULTIPLIER: float = 1.5
-FATIGUE_WARMUP_REPS: int = 5
-REP_HISTORY_SIZE: int = 20
+#: Backwards-compatible alias.  Prefer ``FATIGUE_DURATION_RATIO``.
+FATIGUE_MULTIPLIER: float = FATIGUE_DURATION_RATIO
 
 # ---------------------------------------------------------------------------
 # MediaPipe model download
@@ -274,34 +188,6 @@ if _torch_available:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.net(x)
-
-
-# ---------------------------------------------------------------------------
-# Generic phase detector (replaces old CurlPosition state machine)
-# ---------------------------------------------------------------------------
-
-
-class Phase(Enum):
-    UNKNOWN = auto()
-    EXTENDED = auto()
-    CONTRACTED = auto()
-
-
-@dataclass
-class RepState:
-    phase: Phase = Phase.UNKNOWN
-    rep_count: int = 0
-    phase_start_time: float = 0.0
-    concentric_duration: float = 0.0
-    eccentric_duration: float = 0.0
-    current_rep_duration: float = 0.0
-    rep_durations: deque = field(
-        default_factory=lambda: deque(maxlen=REP_HISTORY_SIZE)
-    )
-    neuromuscular_fatigue: bool = False
-    detected_exercise: str = "unknown"
-    exercise_confidence: float = 0.0
-    baseline_avg_duration: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -402,13 +288,20 @@ class PoseTracker:
         self._load_classifier(classifier_path)
 
         # ── Rep tracking state ────────────────────────────────────────
-        self.rep_state = RepState()
+        # The counter owns the state machine; ``rep_state`` is exposed as a
+        # property so existing callers (app.py) keep working unchanged.
+        self._counter = RepCounter()
         self.latest_telemetry: Optional[dict] = None
         self._frame_counter: int = 0
         self._pred_buffer: deque[str] = deque(maxlen=15)
         self._last_locked_exercise: str = ""
         self._active_rep_key: str = ""
         self._last_world_landmarks: Optional[list] = None
+        #: Screen-space (normalised) landmarks from the most recent frame.
+        #: World landmarks are metric and hip-centred, so they cannot be
+        #: projected to pixels; overlays that need to point AT a joint
+        #: require these.
+        self._last_norm_landmarks: Optional[list] = None
 
     # -- classifier loading ------------------------------------------------
 
@@ -506,6 +399,7 @@ class PoseTracker:
             return frame, None
 
         norm = result.pose_landmarks[0]
+        self._last_norm_landmarks = norm
         _draw_pose_skeleton(frame, norm)
 
         if not result.pose_world_landmarks:
@@ -537,22 +431,30 @@ class PoseTracker:
                 self.rep_state.detected_exercise = smoothed
                 self.rep_state.exercise_confidence = confidence
 
-            self._update_rep_state_machine(
+            event = self._counter.update(
                 angles, self.rep_state.detected_exercise,
             )
+            if event is not None:
+                self._log_rep(event, angles)
+            if self._frame_counter % 90 == 0:
+                self._log_state(angles)
 
-        telemetry = self._build_telemetry(angles)
+        telemetry = self._counter.telemetry(angles)
         self.latest_telemetry = telemetry
         return frame, telemetry
 
+    @property
+    def rep_state(self) -> RepState:
+        """The live rep/fatigue state owned by the internal counter."""
+        return self._counter.state
+
     def reset(self) -> None:
         """Reset rep counter, fatigue state, and telemetry for a new session."""
-        self.rep_state = RepState()
+        self._counter.reset()
         self.latest_telemetry = None
         self._frame_counter = 0
         self._pred_buffer.clear()
         self._last_locked_exercise = ""
-        self._active_rep_key = ""
 
     def close(self) -> None:
         self._landmarker.close()
@@ -673,174 +575,56 @@ class PoseTracker:
             angles[name] = round(angle_between_3d_points(a, b, c), 1)
         return angles
 
-    def _update_rep_state_machine(
-        self, angles: dict[str, float], exercise: str,
-    ) -> None:
-        """Generic two-phase rep counter.
+    # -- logging (state machine itself lives in perception.rep_counter) -----
 
-        Uses ``min()`` (standard) or ``max()`` (inverted) of the primary
-        joint angles rather than the mean.  This prevents one poorly-tracked
-        side from dragging the value into the dead-zone between thresholds
-        where the state machine would stall.
-
-        A full rep = EXTENDED → CONTRACTED → EXTENDED.
-        """
-        rep_key = CLASSIFIER_LABEL_TO_REP_KEY.get(exercise, exercise)
-        config = EXERCISE_REP_CONFIG.get(rep_key, DEFAULT_REP_CONFIG)
-        primary_keys = config["primary_angles"]
-        contracted_thresh = config["contracted"]
-        extended_thresh = config["extended"]
-        inverted = config.get("inverted", False)
-
-        raw_angles = [angles.get(k, 180.0) for k in primary_keys]
-
-        if inverted:
-            driving_angle = float(max(raw_angles))
-        else:
-            driving_angle = float(min(raw_angles))
-
-        is_extended = (
-            (driving_angle <= extended_thresh) if inverted
-            else (driving_angle >= extended_thresh)
-        )
-        is_contracted = (
-            (driving_angle >= contracted_thresh) if inverted
-            else (driving_angle <= contracted_thresh)
-        )
-
-        now = time.monotonic()
+    def _log_state(self, angles: dict[str, float]) -> None:
+        """Periodic one-line state dump for live debugging."""
         state = self.rep_state
+        rep_key, config = resolve_rep_config(state.detected_exercise)
+        angle = self._counter.driving_angle(angles, config)
+        print(
+            f"[STATE] exercise={state.detected_exercise}  rep_key={rep_key}  "
+            f"angle={angle:.1f}  "
+            f"thresh=[{config['contracted']}, {config['extended']}]  "
+            f"phase={state.phase.name}  reps={state.rep_count}",
+            flush=True,
+        )
 
-        if rep_key != getattr(self, "_active_rep_key", ""):
-            self._active_rep_key = rep_key
-            state.phase = Phase.UNKNOWN
-
-        if self._frame_counter % 90 == 0:
-            print(
-                f"[STATE] exercise={exercise}  rep_key={rep_key}  "
-                f"angle={driving_angle:.1f}  "
-                f"thresh=[{contracted_thresh}, {extended_thresh}]  "
-                f"phase={state.phase.name}  reps={state.rep_count}",
-                flush=True,
-            )
-
-        if state.phase == Phase.UNKNOWN:
-            if is_extended:
-                state.phase = Phase.EXTENDED
-            elif is_contracted:
-                state.phase = Phase.CONTRACTED
-            state.phase_start_time = now
-            return
-
-        if state.phase == Phase.EXTENDED and is_contracted:
-            state.concentric_duration = now - state.phase_start_time
-            state.phase = Phase.CONTRACTED
-            state.phase_start_time = now
-
-        elif state.phase == Phase.CONTRACTED and is_extended:
-            state.eccentric_duration = now - state.phase_start_time
-            state.phase = Phase.EXTENDED
-            state.phase_start_time = now
-
-            state.current_rep_duration = (
-                state.concentric_duration + state.eccentric_duration
-            )
-            state.rep_count += 1
-            state.rep_durations.append(state.current_rep_duration)
-            self._evaluate_fatigue()
-            self._log_rep(angles)
-
-    def _log_rep(self, angles: dict[str, float]) -> None:
+    def _log_rep(self, event: RepEvent, angles: dict[str, float]) -> None:
+        """Structured per-rep record, printed as JSON for offline analysis."""
         state = self.rep_state
 
         payload = {
-            "exercise": state.detected_exercise,
+            "exercise": event.exercise,
             "exercise_confidence": state.exercise_confidence,
-            "rep": state.rep_count,
+            "rep": event.rep_number,
             "angles_deg": {k: round(v, 1) for k, v in angles.items()},
-            "rep_time_sec": round(state.current_rep_duration, 3),
-            "concentric_sec": round(state.concentric_duration, 3),
-            "eccentric_sec": round(state.eccentric_duration, 3),
-            "avg_rep_time_sec": round(
-                float(np.mean(state.rep_durations)), 3,
+            "rep_time_sec": event.total_sec,
+            "concentric_sec": event.concentric_sec,
+            "eccentric_sec": event.eccentric_sec,
+            "avg_rep_time_sec": round(float(np.mean(state.rep_durations)), 3),
+            "baseline_avg_sec": event.baseline_avg_sec,
+            "fatigue_threshold_sec": (
+                round(FATIGUE_DURATION_RATIO * event.baseline_avg_sec, 3)
+                if event.baseline_avg_sec > 0 else None
             ),
-            "baseline_avg_sec": round(state.baseline_avg_duration, 3),
-            "fatigue_threshold_sec": round(
-                FATIGUE_MULTIPLIER * state.baseline_avg_duration, 3,
-            ) if state.baseline_avg_duration > 0 else None,
-            "neuromuscular_fatigue": state.neuromuscular_fatigue,
+            "neuromuscular_fatigue": event.neuromuscular_fatigue,
         }
 
         b, r = "\033[1m", "\033[0m"
-        warmup = state.rep_count <= FATIGUE_WARMUP_REPS
-        tag = " (warmup)" if warmup else ""
-        print(f"\n{b}── REP {state.rep_count}{tag} ──{r}", flush=True)
+        tag = " (warmup)" if event.is_warmup else ""
+        print(f"\n{b}── REP {event.rep_number}{tag} ──{r}", flush=True)
         print(json.dumps(payload, indent=2), flush=True)
-        if warmup and state.rep_count == FATIGUE_WARMUP_REPS:
+
+        if event.is_warmup and event.rep_number == FATIGUE_WARMUP_REPS:
             print(
                 f"\033[92m{b}✓ Warmup complete — baseline locked at "
-                f"{state.baseline_avg_duration:.3f}s  "
-                f"(fatigue threshold: "
-                f"{FATIGUE_MULTIPLIER * state.baseline_avg_duration:.3f}s){r}",
+                f"{event.baseline_avg_sec:.3f}s  (fatigue threshold: "
+                f"{FATIGUE_DURATION_RATIO * event.baseline_avg_sec:.3f}s){r}",
                 flush=True,
             )
-        if state.neuromuscular_fatigue:
+        if event.neuromuscular_fatigue:
             print(
                 f"\033[91m{b}>>> NEUROMUSCULAR FATIGUE DETECTED{r}",
                 flush=True,
             )
-
-    def _evaluate_fatigue(self) -> None:
-        """Neuromuscular fatigue detection with a warmup grace period.
-
-        Reps 1-``FATIGUE_WARMUP_REPS`` are *never* flagged.  After the warmup
-        the average duration of those first reps is locked as the baseline.
-        Subsequent reps are flagged when they exceed
-        ``FATIGUE_MULTIPLIER × baseline`` (50 % slower than the warmup pace).
-        """
-        state = self.rep_state
-
-        if state.rep_count <= FATIGUE_WARMUP_REPS:
-            state.neuromuscular_fatigue = False
-            if state.rep_count == FATIGUE_WARMUP_REPS:
-                state.baseline_avg_duration = float(np.mean(
-                    list(state.rep_durations)[:FATIGUE_WARMUP_REPS]
-                ))
-            return
-
-        if state.baseline_avg_duration <= 0:
-            state.neuromuscular_fatigue = False
-            return
-
-        state.neuromuscular_fatigue = (
-            state.current_rep_duration
-            > FATIGUE_MULTIPLIER * state.baseline_avg_duration
-        )
-
-    def _build_telemetry(self, angles: dict[str, float]) -> dict:
-        state = self.rep_state
-        avg_dur = (
-            round(float(np.mean(state.rep_durations)), 3)
-            if state.rep_durations
-            else 0.0
-        )
-        baseline = round(state.baseline_avg_duration, 3)
-        threshold = (
-            round(FATIGUE_MULTIPLIER * state.baseline_avg_duration, 3)
-            if state.baseline_avg_duration > 0
-            else 0.0
-        )
-        return {
-            "exercise": state.detected_exercise,
-            "exercise_confidence": round(state.exercise_confidence, 3),
-            "phase": state.phase.name,
-            "rep_count": state.rep_count,
-            "angles_deg": angles,
-            "concentric_sec": round(state.concentric_duration, 3),
-            "eccentric_sec": round(state.eccentric_duration, 3),
-            "current_rep_sec": round(state.current_rep_duration, 3),
-            "avg_rep_sec": avg_dur,
-            "baseline_avg_sec": baseline,
-            "fatigue_threshold_sec": threshold,
-            "neuromuscular_fatigue": state.neuromuscular_fatigue,
-        }

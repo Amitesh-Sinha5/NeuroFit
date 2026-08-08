@@ -10,3 +10,29 @@ models/*.task
 models/smplx/
 test_images/
 .streamlit/secrets.toml
+
+# Evaluation artefacts — regenerate with `python -m evaluation.run_ablation`.
+# records.json can hold hundreds of model outputs; keep runs out of git and
+# commit only the specific result set a paper cites.
+results/
+!results/.gitkeep
+
+# Rating sheets contain the un-blinding key.
+**/rating/_key.json
+
+# Generated PDFs (source of truth is docs/interview-brief.html)
+docs/*.pdf
+
+# Paper draft — held back until arXiv posting establishes priority.
+# Remove these two lines and commit paper/ once the preprint is up.
+paper/
+
+# Trained weights. The committed-era checkpoint was trained with a
+# random-frame split (see scripts/train_action_classifier.py) and its
+# reported accuracy is not a valid measure of generalisation. Retrain
+# with the group-disjoint split rather than shipping the old weights.
+models/*.pth
+
+# Personal interview brief — carries the same unpublished findings as
+# paper/, so committing it would leak what holding paper/ back protects.
+docs/interview-brief.html
