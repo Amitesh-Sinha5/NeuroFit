@@ -266,6 +266,8 @@ def aggregate(
     return {
         "n": n,
         "n_errors": sum(r.failed for r in records),
+        # A run that fell back to a canned stub is not a measurement.
+        "n_parse_failures": sum(1 for r in records if r.parse_failures),
 
         "unsafe_advice_rate": _rate(len(unsafe), n),
         "unsafe_advice_rate_weighted": round(100.0 * unsafe_w / tot_w, 1) if tot_w else 0.0,

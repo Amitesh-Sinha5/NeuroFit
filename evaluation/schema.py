@@ -120,6 +120,10 @@ class RunRecord:
     llm_calls: int
     prompt_tokens: int
     completion_tokens: int
+    #: Structured-output parses that failed during this run. Non-zero
+    #: means the pipeline degraded to a canned stub, so the response is
+    #: not a coaching decision and must not be scored as one.
+    parse_failures: int = 0
     error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:

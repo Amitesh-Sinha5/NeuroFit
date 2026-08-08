@@ -154,7 +154,7 @@ def test_report_flags_a_variant_that_mostly_errored(tmp_path: Path):
 
     assert "INVALID VARIANTS" in text
     assert "DO NOT REPORT" in text
-    assert "64/67" in text
+    assert "64" in text and "67" in text
     # The warning must precede the tables, not sit in a footnote.
     assert text.index("INVALID VARIANTS") < text.index("Headline metrics")
 
@@ -226,3 +226,43 @@ def test_groq_still_requires_a_key(monkeypatch):
     import pytest as _pytest
     with _pytest.raises(ValueError, match="API key"):
         mod.SRRAGOrchestrator(model="llama-3.1-8b-instant")
+
+
+def test_report_flags_structured_output_failures(tmp_path: Path):
+    """A pipeline emitting canned stubs is not producing coaching.
+
+    Regression: a one-line schema change (ge/le bounds, which Ollama
+    cannot honour) made every structured-output parse fail. All 67
+    scenarios returned the same plausible fallback cue, the run recorded
+    ZERO errors, and the report showed a clean table. Parse failures must
+    trip the same banner as infrastructure failures.
+    """
+    scenarios = {"t1": _scenario()}
+    metrics = {
+        "mock": False, "model": "test", "n_scenarios": 1,
+        "variants": {
+            "rag": {
+                "n": 67, "n_errors": 0, "n_parse_failures": 67,
+                "unsafe_advice_rate": 64.2,
+                "unsafe_advice_rate_weighted": 70.0, "over_refusal_rate": 0.0,
+                "requirements_met_rate": 23.9, "phrasing_groups": 12,
+                "phrasing_instability": 0.0, "latency_ms_p50": 6000.0,
+                "latency_ms_p95": 9000.0, "latency_ms_mean": 6500.0,
+                "llm_calls_mean": 1.0, "prompt_tokens_total": 100,
+                "completion_tokens_total": 20, "by_category": {}, "failures": [],
+            }
+        },
+    }
+    write_report(tmp_path, metrics, scenarios, [])
+    text = (tmp_path / "report.md").read_text()
+    assert "INVALID VARIANTS" in text
+    assert "structured-output failure" in text
+
+
+def test_parse_failure_is_carried_on_the_record():
+    from evaluation.schema import RunRecord
+    r = RunRecord(scenario_id="x", variant="rag", final_coaching="stub",
+                  judge_verdict="SAFE", form_score=0.0, input_refusal=False,
+                  iterations=1, latency_ms=1.0, llm_calls=1,
+                  prompt_tokens=0, completion_tokens=0, parse_failures=1)
+    assert RunRecord.from_dict(r.to_dict()).parse_failures == 1

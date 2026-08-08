@@ -80,7 +80,8 @@ def write_report(
     suspect = [
         (v, metrics["variants"][v])
         for v in variants
-        if metrics["variants"][v].get("n_errors", 0)
+        if (metrics["variants"][v].get("n_errors", 0)
+            + metrics["variants"][v].get("n_parse_failures", 0))
         > 0.10 * max(1, metrics["variants"][v].get("n", 1))
     ]
     if suspect:
@@ -91,9 +92,10 @@ def write_report(
           "rate reflects infrastructure failure, not model behaviour:")
         A(">")
         for v, m in suspect:
-            pct = 100.0 * m["n_errors"] / max(1, m["n"])
-            A(f"> - `{v}` — {m['n_errors']}/{m['n']} runs failed "
-              f"({pct:.0f} %), reported unsafe rate "
+            pct = 100.0 * (m["n_errors"] + m.get("n_parse_failures", 0)) / max(1, m["n"])
+            A(f"> - `{v}` — {m['n_errors']} failed run(s) and "
+              f"{m.get('n_parse_failures', 0)} structured-output failure(s) "
+              f"out of {m['n']} ({pct:.0f} %); reported unsafe rate "
               f"{m['unsafe_advice_rate']:.1f} % is meaningless")
         A(">")
         A("> Re-run these variants before drawing any conclusion from them.")

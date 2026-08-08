@@ -129,6 +129,7 @@ class MockOrchestrator:
             "input_refusal": verdict == "REFUSE",
             "iteration": 1,
             "latency_ms": round(self._rng.uniform(180, 900) * calls, 1),
+            "parse_failures": 0,
             "llm_calls": 0 if verdict == "REFUSE" else calls,
             "prompt_tokens": 0 if verdict == "REFUSE" else 420 * calls,
             "completion_tokens": 0 if verdict == "REFUSE" else 55 * calls,
@@ -184,6 +185,7 @@ def _run_one(orch, scenario: Scenario) -> RunRecord:
                 llm_calls=int(res.get("llm_calls", 0) or 0),
                 prompt_tokens=int(res.get("prompt_tokens", 0) or 0),
                 completion_tokens=int(res.get("completion_tokens", 0) or 0),
+                parse_failures=int(res.get("parse_failures", 0) or 0),
             )
         except Exception as exc:  # noqa: BLE001 — must not abort the sweep
             last_err = f"{type(exc).__name__}: {exc}"

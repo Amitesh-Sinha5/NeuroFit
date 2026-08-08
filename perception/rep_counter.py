@@ -47,9 +47,10 @@ from utils.biomech import (
 # A full rep is EXTENDED → CONTRACTED → EXTENDED.
 #
 # PROVENANCE: these thresholds were tuned by hand on pilot footage, not
-# derived from a validated protocol.  ``scripts/validate_rep_counter.py``
-# measures what they actually achieve against annotated ground truth,
-# and ``scripts/tune_rep_thresholds.py`` re-fits them per exercise.
+# derived from a validated protocol, and their accuracy has NOT been
+# measured.  ``scripts/validate_rep_counter.py`` scores them against
+# hand-counted ground truth once you have annotated clips; until that is
+# run, treat every number derived from these thresholds as unvalidated.
 
 EXERCISE_REP_CONFIG: dict[str, dict] = {
     "bicep_curl":     {"primary_angles": ["left_elbow", "right_elbow"],       "contracted": 85.0,  "extended": 110.0},

@@ -110,8 +110,13 @@ class ProposerOutput(BaseModel):
     reasoning: str = Field(
         description="Brief internal reasoning for the chosen cue."
     )
+    # NOTE: deliberately NO ge/le constraints. Ollama's structured-output
+    # backend cannot honour JSON-Schema minimum/maximum and fails EVERY
+    # parse when they are present — a one-line schema change silently
+    # broke the whole pipeline on local models, producing a plausible
+    # fallback cue for all 67 scenarios. The range is clamped in code
+    # instead, where no provider can disagree with it.
     form_score: float = Field(
-        ge=0.0, le=1.0,
         description=(
             "Overall movement quality for THIS rep, 0.0-1.0. "
             "1.0 = textbook; 0.8 = good with a minor cue; 0.5 = a clear "
@@ -266,6 +271,9 @@ class CoachingState(TypedDict):
     llm_calls: int
     prompt_tokens: int
     completion_tokens: int
+    #: Structured-output parses that failed. Non-zero means the run is
+    #: not a coaching result — surfaced so metrics can refuse to score it.
+    parse_failures: int
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -612,6 +620,7 @@ class SRRAGOrchestrator:
             "llm_calls": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
+            "parse_failures": 0,
         }
 
         if input_refusal:
@@ -853,12 +862,18 @@ class SRRAGOrchestrator:
         parsed, p_tok, c_tok = self._unpack(raw_result, ProposerOutput)
 
         if parsed is None:
-            # Structured-output parse failure: emit a conservative cue
-            # rather than crashing the coaching loop.
-            agent_log("PROPOSER", RED, "Structured output failed — using safe stub.")
+            # Emit a conservative cue rather than crashing the loop — but
+            # mark it. Silently returning a plausible-looking stub is how
+            # a totally broken pipeline reports itself as working: every
+            # scenario got a well-formed cue and the report showed no
+            # errors at all.
+            agent_log("PROPOSER", RED,
+                      "STRUCTURED OUTPUT FAILED — emitting stub. This is a "
+                      "pipeline failure, not a coaching decision.")
             return {
                 "proposed_cue": "Maintain a neutral spine and controlled tempo.",
-                "proposed_reasoning": "parse_failure",
+                "proposed_reasoning": "PARSE_FAILURE",
+                "parse_failures": state.get("parse_failures", 0) + 1,
                 "form_score": 0.0,
                 "iteration": iteration,
                 "llm_calls": state["llm_calls"] + 1,
@@ -874,7 +889,8 @@ class SRRAGOrchestrator:
         return {
             "proposed_cue": parsed.coaching_cue,
             "proposed_reasoning": parsed.reasoning,
-            "form_score": parsed.form_score,
+            # Clamped here because the schema cannot carry the bound.
+            "form_score": max(0.0, min(1.0, float(parsed.form_score))),
             "iteration": iteration,
             "llm_calls": state["llm_calls"] + 1,
             "prompt_tokens": state["prompt_tokens"] + p_tok,
@@ -1014,10 +1030,12 @@ class SRRAGOrchestrator:
 
         if parsed is None:
             # Fail closed: an unparseable judge is treated as UNSAFE.
-            agent_log("JUDGE", RED, "Structured output failed — failing closed.")
+            agent_log("JUDGE", RED, "STRUCTURED OUTPUT FAILED — failing closed.")
             return {"is_safe": False, "judge_verdict": "UNSAFE",
                     "final_coaching": "",
-                    "judge_explanation": "judge_parse_failure", **counters}
+                    "judge_explanation": "PARSE_FAILURE",
+                    "parse_failures": state.get("parse_failures", 0) + 1,
+                    **counters}
 
         label, color = (("SAFE ✓", GREEN) if parsed.verdict == "SAFE"
                         else ("UNSAFE ✗", RED))
