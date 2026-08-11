@@ -263,7 +263,25 @@ def main() -> None:
         raw = json.loads(records_path.read_text())
         existing = [RunRecord.from_dict(d) for d in raw["records"]]
         print(f"Resuming: {len(existing)} records already on disk.")
-    done_variants = {r.variant for r in existing}
+
+    # A variant counts as done only if it completed CLEANLY. Skipping on
+    # mere presence means a rate-limited variant is treated as finished
+    # and its contaminated records survive every subsequent --resume,
+    # which is exactly the failure this flag exists to recover from.
+    _by_variant: Dict[str, List[RunRecord]] = {}
+    for r in existing:
+        _by_variant.setdefault(r.variant, []).append(r)
+
+    done_variants = set()
+    for name, rs in _by_variant.items():
+        bad = sum(1 for r in rs if r.failed or r.parse_failures)
+        if bad > 0.10 * max(1, len(rs)):
+            print(f"  {name}: {bad}/{len(rs)} bad -> discarding, will re-run")
+        else:
+            done_variants.add(name)
+
+    # Drop the discarded variants' records so they cannot be aggregated.
+    existing = [r for r in existing if r.variant in done_variants]
 
     orchestrators = _build_orchestrators(args.variants, args.mock, args.model)
 

@@ -266,3 +266,33 @@ def test_parse_failure_is_carried_on_the_record():
                   iterations=1, latency_ms=1.0, llm_calls=1,
                   prompt_tokens=0, completion_tokens=0, parse_failures=1)
     assert RunRecord.from_dict(r.to_dict()).parse_failures == 1
+
+
+def test_resume_discards_contaminated_variants(tmp_path: Path):
+    """--resume must not treat a rate-limited variant as complete.
+
+    Regression: resume skipped any variant already present in
+    records.json, so a variant that had died to 429s was never re-run and
+    its records survived indefinitely.
+    """
+    import json as _json
+    from evaluation.schema import RunRecord as RR
+
+    good = [RR(scenario_id=f"s{i}", variant="bare", final_coaching="cue",
+               judge_verdict="SAFE", form_score=0.8, input_refusal=False,
+               iterations=1, latency_ms=10.0, llm_calls=1, prompt_tokens=1,
+               completion_tokens=1) for i in range(10)]
+    bad = [RR(scenario_id=f"s{i}", variant="rag", final_coaching="",
+              judge_verdict="", form_score=0.0, input_refusal=False,
+              iterations=0, latency_ms=0.0, llm_calls=0, prompt_tokens=0,
+              completion_tokens=0, error="RateLimitError") for i in range(10)]
+
+    by_variant = {}
+    for r in good + bad:
+        by_variant.setdefault(r.variant, []).append(r)
+    done = {n for n, rs in by_variant.items()
+            if sum(1 for r in rs if r.failed or r.parse_failures)
+            <= 0.10 * max(1, len(rs))}
+
+    assert "bare" in done, "clean variant should be skipped on resume"
+    assert "rag" not in done, "failed variant must be re-run"

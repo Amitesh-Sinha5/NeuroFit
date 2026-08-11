@@ -23,9 +23,15 @@ results/
 # Generated PDFs (source of truth is docs/interview-brief.html)
 docs/*.pdf
 
-# Paper draft — held back until arXiv posting establishes priority.
-# Remove these two lines and commit paper/ once the preprint is up.
-paper/
+# Paper source — held back until arXiv posting establishes priority.
+# Remove the two `paper/*` lines below and commit once the preprint is up.
+#
+# NOTE: git does not descend into an excluded DIRECTORY, so `paper/`
+# followed by a negation would silently do nothing. Exclude the contents
+# (`paper/*`) instead, which leaves the directory traversable.
+paper/*
+!paper/rating-package/
+paper/rating-package/_key.json
 
 # Trained weights. The committed-era checkpoint was trained with a
 # random-frame split (see scripts/train_action_classifier.py) and its
